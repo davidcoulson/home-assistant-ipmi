@@ -56,19 +56,27 @@ Do not add code outside `custom_components/ipmi/` unless the task is docs, CI, t
 
 Addon HTTP uses **GET** (query params; supported by current addons). POST is only used after a successful probe.
 
+BMC secrets (`password`, `kg_key`) go in the `X-Ipmi-Password` / `X-Ipmi-Kg-Key` headers (read by ipmi-server 2.5.1+) and never in the query string, unless the entry opts into `legacy_addon_query_auth` for older addons. Do not add an automatic query fallback. A `$password$` placeholder in `send_command` is part of the command text and is still sent in `params`.
+
 | Capability | Addon / standalone | python-ipmi |
 |---|---|---|
 | Sensors (temp/fan/voltage) | yes | yes |
 | Current / power / time | yes | when SDR type/units map |
+| DCMI power reading | yes | yes (best effort, `_add_rmcp_dcmi_power`; same keys as addon) |
 | Chassis power commands | yes | yes |
 | Custom `send_command` | yes only | no |
-| Kg key (RMCP+) | yes | ignored (warning logged) |
+| IPMI 2.0 (RMCP+) | yes (`lanplus`) | opt-in via `native_protocol` (default IPMI 1.5) |
+| Kg key (RMCP+) | yes | with `native_protocol=rmcpplus` only (warning over IPMI 1.5) |
 
 When changing connection or auth behavior, keep addon-first fallback as the **default** (`auto`) and preserve both paths unless the task explicitly drops one.
+
+The python-ipmi LAN protocol comes from config entry data `native_protocol` (`rmcp` = IPMI 1.5, default and historical behavior; `rmcpplus` = IPMI 2.0) and `native_cipher_suite` (`auto` or `1/2/3/15/16/17`, RMCP+ only). `util.native_interface_args` builds the `create_interface` arguments; a missing or unknown protocol must keep returning the exact IPMI 1.5 arguments. These settings never affect the addon path.
 
 Chassis commands (`power_on`, `soft_shutdown`, …) run through `_chassis_command`: addon first, RMCP fallback, raise `IpmiChassisCommandError` on failure. RMCP poll and chassis control share `_rmcp_lock`. Entities use `helpers.async_run_chassis_command` → `HomeAssistantError`. Prefer **buttons** over the power switch in automations (HA skips switch services when `is_on` already matches).
 
 ## Compatibility rules
+
+- `send_command` is **admin-only** (#89): the handler checks the caller with `util.service_caller_denial` and raises `Unauthorized` / `UnknownUser`. Keep that check; don't switch to `async_register_admin_service` unless the minimum supported HA is 2025.6+ (older versions reject `supports_response` there).
 
 - **Never change** existing entity `unique_id` strings (`{entry_id}_{alias}_{key}` / switch form).
 - **Never remove** State sensor, device actions, or `send_command` without an explicit breaking-change request.

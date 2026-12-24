@@ -20,7 +20,9 @@ from homeassistant.helpers.dispatcher import dispatcher_send
 
 from .const import (
     ADDON_FAILURE_SKIP_THRESHOLD,
+    ADDON_KG_KEY_HEADER,
     ADDON_META_PATH,
+    ADDON_PASSWORD_HEADER,
     ADDON_SKIP_SECONDS,
     BACKEND_ADDON,
     BACKEND_NONE,
@@ -31,22 +33,29 @@ from .const import (
     CONF_IGNORE_CHECKSUM_ERRORS,
     CONF_LEGACY_ADDON_QUERY_AUTH,
     CONF_ALLOW_LEGACY_RMCP,
+    CONF_NATIVE_CIPHER_SUITE,
+    CONF_NATIVE_PROTOCOL,
     DEFAULT_BACKEND_PREFERENCE,
     DEFAULT_HTTP_CONNECT_TIMEOUT,
     DEFAULT_HTTP_TIMEOUT,
+    DEFAULT_NATIVE_CIPHER_SUITE,
+    DEFAULT_NATIVE_PROTOCOL,
     DEFAULT_SENSOR_TYPES,
     DEFAULT_UPDATE_BUDGET,
     IPMI_NEW_SENSOR_SIGNAL,
+    NATIVE_PROTOCOL_RMCPPLUS,
     SENSOR_TYPES,
 )
 from .util import (
     addon_action_succeeded,
     categorize_rmcp_sensor,
+    dcmi_power_reading_sensors,
     effective_sensor_types,
     generate_sensor_id,
     IpmiChassisCommandError,
     iter_discovered_sensor_ids,
     looks_like_auth_error,
+    native_interface_args,
     normalize_addon_mapping,
     normalize_addon_sensor_groups,
     power_only_poll,
@@ -56,6 +65,11 @@ from .util import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Consecutive DCMI power reading failures (timeouts, transport errors) before the
+# integration stops asking until it is reloaded. A completion-code error (the BMC
+# answering "not supported") disables it immediately.
+_DCMI_MAX_FAILURES = 3
 
 # HTTP statuses that mean "this addon build does not accept POST" → fall back to GET.
 _POST_UNSUPPORTED_STATUSES = frozenset({404, 405, 501})
@@ -112,6 +126,12 @@ class IpmiServer:
         self._password = connection_data.get("password")
         self._kg_key = connection_data.get("kg_key")
         self._privilege_level = connection_data.get("privilege_level")
+        self._native_protocol = connection_data.get(
+            CONF_NATIVE_PROTOCOL, DEFAULT_NATIVE_PROTOCOL
+        )
+        self._native_cipher_suite = connection_data.get(
+            CONF_NATIVE_CIPHER_SUITE, DEFAULT_NATIVE_CIPHER_SUITE
+        )
         self._addon_url = (
             f"{connection_data.get('ipmi_server_host')}:"
             f"{connection_data.get('addon_port')}"
@@ -156,11 +176,23 @@ class IpmiServer:
         self._update_lock = threading.Lock()
         self._poll_context = threading.local()
 
+        # DCMI power reading on the RMCP path (best effort, see _add_rmcp_dcmi_power).
+        self._dcmi_supported: bool = True
+        self._dcmi_failures = 0
+
     @property
     def _addon_origin(self) -> str:
         """Return an endpoint origin without userinfo, query, or path secrets."""
         parts = urlsplit(self._addon_url)
         return f"{parts.scheme}://{parts.hostname}"
+
+    @property
+    def _legacy_downgrade(self) -> bool:
+        """True when native IPMI 1.5 would drop lanplus encryption or Kg auth."""
+        native = (self._native_protocol or "").strip().lower()
+        return native != NATIVE_PROTOCOL_RMCPPLUS and bool(
+            self._addon_interface == "lanplus" or self._kg_key
+        )
 
     @property
     def name(self) -> str:
@@ -200,7 +232,7 @@ class IpmiServer:
         return {sensor_type: {} for sensor_type in SENSOR_TYPES}
 
     def _addon_query_params(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Build addon request parameters (auth + optional extras)."""
+        """Build addon query parameters (secrets only with legacy query auth)."""
         params: dict[str, Any] = {
             "host": self._host,
             "port": self._port,
@@ -296,8 +328,7 @@ class IpmiServer:
     def _should_try_rmcp(self) -> bool:
         """Whether RMCP fallback / primary is allowed."""
         return self._backend_preference != BACKEND_PREFERENCE_ADDON and (
-            self._allow_legacy_rmcp
-            or not (self._addon_interface == "lanplus" or self._kg_key)
+            self._allow_legacy_rmcp or not self._legacy_downgrade
         )
 
     def _record_addon_transport_failure(self) -> None:
@@ -346,8 +377,8 @@ class IpmiServer:
         headers = {}
         if not self._legacy_addon_query_auth:
             headers = {
-                "X-Ipmi-Password": self._password or "",
-                "X-Ipmi-Kg-Key": self._kg_key or "",
+                ADDON_PASSWORD_HEADER: self._password or "",
+                ADDON_KG_KEY_HEADER: self._kg_key or "",
             }
         params = self._addon_query_params(extra)
         url = self._addon_url
@@ -572,6 +603,8 @@ class IpmiServer:
                                 name = f"{name} {s.number}"
                             json["sensors"][category][id_string] = name
                             json["states"][id_string] = value
+
+                self._add_rmcp_dcmi_power(ipmi, json)
             except Exception:
                 # Drop cached session so the next call reconnects.
                 self._invalidate_rmcp_session_unlocked()
@@ -589,6 +622,51 @@ class IpmiServer:
             return None
 
         return json
+
+    def _add_rmcp_dcmi_power(self, ipmi: pyipmi.Ipmi, json: dict[str, Any]) -> None:
+        """Add DCMI power readings (``dcmi power reading``) to an RMCP poll.
+
+        Some BMCs (e.g. Supermicro X11) only report power through DCMI, not SDR.
+        Best effort: errors are logged at debug level and never fail the poll.
+        Sensors already reported by SDR under the same key are left untouched.
+        Caller holds RMCP lock.
+        """
+        if not self._dcmi_supported or "power" not in self._sensor_types:
+            return
+
+        self._remaining_poll_time()
+        try:
+            reading = ipmi.get_power_reading(1)
+        except pyipmi.errors.CompletionCodeError as err:
+            self._dcmi_supported = False
+            _LOGGER.debug(
+                "IPMI server %s does not support DCMI power reading (CC=0x%02x); "
+                "not asking again until reload",
+                self._host,
+                err.cc,
+            )
+            return
+        except Exception as err:  # pylint: disable=broad-except
+            self._dcmi_failures += 1
+            if self._dcmi_failures >= _DCMI_MAX_FAILURES:
+                self._dcmi_supported = False
+            _LOGGER.debug(
+                "DCMI power reading for IPMI server %s failed (%d/%d): %s",
+                self._host,
+                self._dcmi_failures,
+                _DCMI_MAX_FAILURES,
+                type(err).__name__,
+            )
+            return
+
+        self._dcmi_failures = 0
+        for category, sensor_id, name, value in dcmi_power_reading_sensors(
+            reading, self._sensor_types
+        ):
+            if sensor_id in json["states"]:
+                continue
+            json["sensors"][category][sensor_id] = name
+            json["states"][sensor_id] = value
 
     def run_rmcp_command(self, command: int) -> None:
         """Send a chassis control command over RMCP.
@@ -655,9 +733,7 @@ class IpmiServer:
         """Return a (re)used RMCP session. Caller must hold ``_rmcp_lock``."""
         if not self._should_try_rmcp():
             raise IpmiChassisCommandError("Legacy RMCP is disabled by connection policy")
-        if (
-            self._addon_interface == "lanplus" or self._kg_key
-        ) and not self._warned_rmcp_downgrade:
+        if self._legacy_downgrade and not self._warned_rmcp_downgrade:
             _LOGGER.warning(
                 "Using legacy IPMI 1.5 RMCP for %s; lanplus encryption and Kg key "
                 "authentication are unavailable. Disable allow_legacy_rmcp to prevent this downgrade",
@@ -667,8 +743,11 @@ class IpmiServer:
         if self._rmcp_ipmi is not None:
             return self._rmcp_ipmi
 
+        interface_name, interface_kwargs = native_interface_args(
+            self._native_protocol, self._native_cipher_suite, self._kg_key
+        )
         interface = pyipmi.interfaces.create_interface(
-            "rmcp", slave_address=0x81, host_target_address=0x20, keep_alive_interval=0
+            interface_name, **interface_kwargs
         )
         ipmi = pyipmi.create_connection(interface)
         ipmi.session.set_session_type_rmcp(self._host, int(self._port))
@@ -676,12 +755,12 @@ class IpmiServer:
             self._username or "", self._password or ""
         )
 
-        # Note: python-ipmi library does not support Kg keys - only ipmi-server addon supports this
-        if self._kg_key:
+        # Kg keys are only used by RMCP+ (IPMI 2.0); IPMI 1.5 has no Kg.
+        if self._kg_key and interface_name != NATIVE_PROTOCOL_RMCPPLUS:
             _LOGGER.warning(
-                "Kg key specified but python-ipmi library does not support Kg key "
-                "authentication. Kg key will be ignored. Consider using the "
-                "ipmi-server addon for full feature support."
+                "Kg key specified but the python-ipmi connection uses IPMI 1.5, "
+                "which does not support Kg keys. Kg key will be ignored. Select "
+                "IPMI 2.0 (RMCP+) as the IPMI protocol or use the ipmi-server addon."
             )
 
         if self._privilege_level:

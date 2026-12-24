@@ -1,6 +1,6 @@
 """Offline regressions for the verified review findings."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -978,3 +978,92 @@ def test_missing_device_has_no_actions(device_actions):
     hass = action_hass({})
     hass.registry.async_get = lambda device: None
     assert asyncio.run(device_actions["async_get_actions"](hass, "missing")) == []
+
+
+@pytest.mark.parametrize("post", [False, True])
+def test_secrets_never_in_request_url_or_params(harness, post):
+    requests = harness._server_mod.requests
+    srv = harness._make_server(password="pw-sentinel", kg_key="kg-sentinel")
+    srv._addon_use_post = post
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"success": True, "output": "ok"}
+    with patch.object(requests, "post" if post else "get", return_value=response) as send:
+        srv.get_from_addon(None)
+        srv.send_command("chassis status", False)
+    assert send.call_count == 2
+    for call in send.call_args_list:
+        sent = call.kwargs["json" if post else "params"]
+        url = requests.Request("GET", call.args[0], params=sent).prepare().url
+        assert "sentinel" not in url
+        assert "sentinel" not in str(sent)
+        assert call.kwargs["headers"]["X-Ipmi-Password"] == "pw-sentinel"
+
+
+@pytest.mark.parametrize(
+    ("user_id", "user", "error"),
+    [
+        (None, None, None),
+        ("u", MagicMock(is_admin=True), None),
+        ("u", MagicMock(is_admin=False), "Unauthorized"),
+        ("gone", None, "UnknownUser"),
+    ],
+)
+def test_send_command_service_is_admin_only(user_id, user, error):
+    import asyncio
+    from types import SimpleNamespace
+
+    class Denied(Exception):
+        def __init__(self, context):
+            super().__init__()
+
+    server = MagicMock()
+    registered = {}
+
+    async def run(func, *args):
+        return func(*args)
+
+    hass = SimpleNamespace(
+        data={},
+        auth=SimpleNamespace(async_get_user=AsyncMock(return_value=user)),
+        services=SimpleNamespace(
+            async_register=lambda domain, name, handler, **kw: registered.update(
+                {name: handler}
+            )
+        ),
+        async_add_executor_job=run,
+    )
+    namespace = load_definitions(
+        "__init__.py",
+        ["async_setup"],
+        {
+            "DOMAIN": "ipmi",
+            "IpmiData": dict,
+            "IPMI_DATA": "data",
+            "SERVICE_SEND_COMMAND": "send_command",
+            "SupportsResponse": SimpleNamespace(ONLY="only"),
+            "SERVICE_CALLER_UNKNOWN": test_util.util.SERVICE_CALLER_UNKNOWN,
+            "service_caller_denial": test_util.util.service_caller_denial,
+            "Unauthorized": type("Unauthorized", (Denied,), {}),
+            "UnknownUser": type("UnknownUser", (Denied,), {}),
+            "get_ipmi_server": lambda *args: {"data": server},
+        },
+    )
+    asyncio.run(namespace["async_setup"](hass, {}))
+    call = SimpleNamespace(
+        context=SimpleNamespace(user_id=user_id), data={"command": "bmc info"}
+    )
+    if error:
+        with pytest.raises(namespace[error]):
+            asyncio.run(registered["send_command"](call))
+        server.send_command.assert_not_called()
+    else:
+        asyncio.run(registered["send_command"](call))
+        server.send_command.assert_called_once_with("bmc info", False)
+
+
+@pytest.mark.parametrize("secure", [{"addon_interface": "lanplus"}, {"kg_key": "AABB"}])
+def test_strict_policy_allows_rmcpplus(harness, secure):
+    srv = harness._make_server(
+        allow_legacy_rmcp=False, native_protocol="rmcpplus", **secure
+    )
+    assert srv._should_try_rmcp()

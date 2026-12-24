@@ -27,6 +27,26 @@ class TestFormatEntryUniqueId:
         )
 
 
+class TestServiceCallerDenial:
+    """send_command is admin-only (#89)."""
+
+    def test_no_user_is_allowed(self) -> None:
+        # Automations fired by triggers and internal calls carry no user.
+        assert util.service_caller_denial(None, None) is None
+        assert util.service_caller_denial("", None) is None
+
+    def test_admin_is_allowed(self) -> None:
+        admin = MagicMock(is_admin=True)
+        assert util.service_caller_denial("user-1", admin) is None
+
+    def test_non_admin_is_refused(self) -> None:
+        user = MagicMock(is_admin=False)
+        assert util.service_caller_denial("user-1", user) == util.SERVICE_CALLER_NOT_ADMIN
+
+    def test_unknown_user_is_refused(self) -> None:
+        assert util.service_caller_denial("gone", None) == util.SERVICE_CALLER_UNKNOWN
+
+
 class TestAsStrList:
     def test_list_passthrough(self) -> None:
         assert util.as_str_list(["temperature", "fan"]) == ["temperature", "fan"]
@@ -172,6 +192,18 @@ class TestRedactConnectionSecrets:
         message = "connection refused"
         assert util.redact_connection_secrets(message) == message
 
+    def test_redacts_url_encoded_password(self) -> None:
+        # requests encodes query values with quote_plus; HTTPError text includes the URL.
+        message = "500 Server Error for url: http://x/?password=p%40ss+w%26rd&user=a"
+        assert (
+            util.redact_connection_secrets(message, "p@ss w&rd")
+            == "500 Server Error for url: http://x/?password=***&user=a"
+        )
+
+    def test_redacts_percent_encoded_space(self) -> None:
+        message = "http://x/?password=p%20w"
+        assert util.redact_connection_secrets(message, "p w") == "http://x/?password=***"
+
 
 class TestLooksLikeAuthError:
     @pytest.mark.parametrize(
@@ -251,6 +283,59 @@ class TestAddonActionSucceeded:
 
     def test_none(self) -> None:
         assert util.addon_action_succeeded(None) is False
+
+
+_LEGACY_RMCP_KWARGS = {
+    "slave_address": 0x81,
+    "host_target_address": 0x20,
+    "keep_alive_interval": 0,
+}
+
+
+class TestNativeInterfaceArgs:
+
+    @pytest.mark.parametrize("protocol", [None, "", "rmcp", "RMCP", "unknown"])
+    def test_default_is_unchanged_ipmi_15(self, protocol) -> None:
+        assert util.native_interface_args(protocol) == ("rmcp", _LEGACY_RMCP_KWARGS)
+
+    def test_ipmi_15_ignores_cipher_suite_and_kg(self) -> None:
+        assert util.native_interface_args("rmcp", "3", "ABCD") == (
+            "rmcp",
+            _LEGACY_RMCP_KWARGS,
+        )
+
+    def test_rmcpplus_auto_leaves_cipher_to_python_ipmi(self) -> None:
+        name, kwargs = util.native_interface_args("rmcpplus", "auto")
+        assert name == "rmcpplus"
+        assert kwargs == _LEGACY_RMCP_KWARGS
+
+    def test_rmcpplus_fixed_cipher_suite(self) -> None:
+        name, kwargs = util.native_interface_args("rmcpplus", "3")
+        assert name == "rmcpplus"
+        assert kwargs == {**_LEGACY_RMCP_KWARGS, "cipher_suite": 3}
+
+    def test_rmcpplus_passes_kg_as_bytes(self) -> None:
+        _, kwargs = util.native_interface_args("rmcpplus", None, "0A0B")
+        assert kwargs["kg"] == b"\x0a\x0b"
+
+    def test_rmcpplus_without_kg_omits_it(self) -> None:
+        _, kwargs = util.native_interface_args("rmcpplus", None, "")
+        assert "kg" not in kwargs
+
+
+class TestNormalizeCipherSuite:
+    @pytest.mark.parametrize("value", [None, "", "auto", "AUTO", " auto "])
+    def test_auto_values(self, value) -> None:
+        assert util.normalize_cipher_suite(value) is None
+
+    @pytest.mark.parametrize("value,expected", [("3", 3), (17, 17), (" 1 ", 1)])
+    def test_fixed_values(self, value, expected) -> None:
+        assert util.normalize_cipher_suite(value) == expected
+
+    @pytest.mark.parametrize("value", ["0", "4", "18", "abc"])
+    def test_invalid_values_raise(self, value) -> None:
+        with pytest.raises(ValueError):
+            util.normalize_cipher_suite(value)
 
 
 class TestIpmiServerLogic:
@@ -333,6 +418,63 @@ class TestIpmiServerLogic:
         }
         connection.update(overrides)
         return self._server_mod.IpmiServer(MagicMock(), "entry1", connection)
+
+    def _connect_with_mocks(self, srv):
+        interfaces = self._server_mod.pyipmi.interfaces
+        with (
+            patch.object(interfaces, "create_interface") as create_interface,
+            patch.object(self._server_mod.pyipmi, "create_connection") as create_conn,
+        ):
+            ipmi = srv._connect_unlocked()
+        return create_interface, create_conn, ipmi
+
+    def test_connect_default_uses_ipmi_15_as_before(self) -> None:
+        srv = self._make_server()
+        create_interface, _, ipmi = self._connect_with_mocks(srv)
+        create_interface.assert_called_once_with(
+            "rmcp", slave_address=0x81, host_target_address=0x20, keep_alive_interval=0
+        )
+        ipmi.session.set_session_type_rmcp.assert_called_once_with("192.0.2.1", 623)
+        ipmi.session.set_auth_type_user.assert_called_once_with("admin", "secret")
+        ipmi.session.set_priv_level.assert_called_once_with("ADMINISTRATOR")
+        ipmi.open.assert_called_once()
+
+    def test_connect_rmcpplus_with_cipher_suite(self) -> None:
+        srv = self._make_server(
+            native_protocol="rmcpplus",
+            native_cipher_suite="3",
+            privilege_level="USER",
+        )
+        create_interface, _, ipmi = self._connect_with_mocks(srv)
+        create_interface.assert_called_once_with(
+            "rmcpplus",
+            slave_address=0x81,
+            host_target_address=0x20,
+            keep_alive_interval=0,
+            cipher_suite=3,
+        )
+        ipmi.session.set_priv_level.assert_called_once_with("USER")
+
+    def test_connect_rmcpplus_passes_kg_without_warning(self, caplog) -> None:
+        srv = self._make_server(native_protocol="rmcpplus", kg_key="0A0B")
+        with caplog.at_level("WARNING"):
+            create_interface, _, _ = self._connect_with_mocks(srv)
+        assert create_interface.call_args.kwargs["kg"] == b"\x0a\x0b"
+        assert "Kg key" not in caplog.text
+
+    def test_connect_ipmi_15_warns_about_kg(self, caplog) -> None:
+        srv = self._make_server(kg_key="0A0B")
+        with caplog.at_level("WARNING"):
+            create_interface, _, _ = self._connect_with_mocks(srv)
+        assert "kg" not in create_interface.call_args.kwargs
+        assert "Kg key" in caplog.text
+
+    def test_python_ipmi_builds_rmcpplus_interface(self) -> None:
+        """The installed python-ipmi accepts the arguments we build (no network)."""
+        name, kwargs = self._server_mod.native_interface_args("rmcpplus", "3", "0A0B")
+        interface = self._server_mod.pyipmi.interfaces.create_interface(name, **kwargs)
+        assert interface.cipher_suites == (3,)
+        assert interface.kg == b"\x0a\x0b"
 
     def test_rmcp_preference_skips_addon(self) -> None:
         srv = self._make_server(backend_preference="rmcp")
@@ -644,3 +786,115 @@ def test_redact_connection_secrets_url_encoded() -> None:
     for form in (pw, quote(pw), quote_plus(pw)):
         out = util.redact_connection_secrets(f"url /?password={form}&x=1", pw, None)
         assert form not in out
+
+
+class TestDcmiPowerReadingSensors:
+    @staticmethod
+    def _reading(**overrides):
+        from types import SimpleNamespace
+
+        values = {
+            "current_power": 142,
+            "minimum_power": 10,
+            "maximum_power": 504,
+            "average_power": 143,
+            "period": 1000,
+            "reading_state": 0x40,
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def test_power_keys_match_addon_ipmitool_labels(self) -> None:
+        entries = util.dcmi_power_reading_sensors(self._reading(), ["power"])
+        assert entries == [
+            ("power", "instantaneous_power_reading", "Instantaneous power reading", 142),
+            (
+                "power",
+                "minimum_during_sampling_period",
+                "Minimum during sampling period",
+                10,
+            ),
+            (
+                "power",
+                "maximum_during_sampling_period",
+                "Maximum during sampling period",
+                504,
+            ),
+            (
+                "power",
+                "average_power_reading_over_sample_period",
+                "Average power reading over sample period",
+                143,
+            ),
+        ]
+
+    def test_sampling_period_in_seconds_when_time_selected(self) -> None:
+        entries = util.dcmi_power_reading_sensors(
+            self._reading(period=5000), ["power", "time"]
+        )
+        assert entries[-1] == ("time", "sampling_period", "Sampling period", 5)
+
+    def test_respects_sensor_type_filter(self) -> None:
+        assert util.dcmi_power_reading_sensors(self._reading(), ["temperature"]) == []
+        entries = util.dcmi_power_reading_sensors(self._reading(), ["time"])
+        assert [e[0] for e in entries] == ["time"]
+
+    def test_none_reading_and_missing_fields(self) -> None:
+        assert util.dcmi_power_reading_sensors(None, ["power", "time"]) == []
+        entries = util.dcmi_power_reading_sensors(
+            self._reading(minimum_power=None, period=None), ["power", "time"]
+        )
+        assert [e[1] for e in entries] == [
+            "instantaneous_power_reading",
+            "maximum_during_sampling_period",
+            "average_power_reading_over_sample_period",
+        ]
+
+    def test_parses_real_python_ipmi_response(self) -> None:
+        pytest.importorskip("pyipmi.msgs.dcmi")
+        from pyipmi.msgs import decode_message, dcmi
+
+        rsp = dcmi.GetPowerReadingRsp()
+        # CC, group ext 0xDC, current=142, min=10, max=504, avg=143,
+        # timestamp, period=1000 ms, state=0x40 (measurement active).
+        data = bytes(
+            [0x00, 0xDC, 142, 0, 10, 0, 0xF8, 0x01, 143, 0, 0, 0, 0, 0]
+            + [0xE8, 0x03, 0, 0, 0x40]
+        )
+        decode_message(rsp, data)
+        entries = util.dcmi_power_reading_sensors(rsp, ["power", "time"])
+        assert dict((e[1], e[3]) for e in entries) == {
+            "instantaneous_power_reading": 142,
+            "minimum_during_sampling_period": 10,
+            "maximum_during_sampling_period": 504,
+            "average_power_reading_over_sample_period": 143,
+            "sampling_period": 1,
+        }
+
+
+class TestEffectiveScanInterval:
+    def test_power_on_uses_scan_interval(self) -> None:
+        assert util.effective_scan_interval(30, 600, True) == 30
+
+    def test_power_off_uses_off_interval(self) -> None:
+        assert util.effective_scan_interval(30, 600, False) == 600
+
+    def test_unknown_power_uses_scan_interval(self) -> None:
+        assert util.effective_scan_interval(30, 600, None) == 30
+
+    @pytest.mark.parametrize("off", [0, None, "", "bad", -5])
+    def test_disabled_or_invalid_off_keeps_scan_interval(self, off) -> None:
+        assert util.effective_scan_interval(60, off, False) == 60
+
+    def test_default_matches_historical_single_interval(self) -> None:
+        assert util.effective_scan_interval(60) == 60
+        assert util.effective_scan_interval(60, power_on=False) == 60
+
+    def test_off_interval_below_minimum_is_raised(self) -> None:
+        assert util.effective_scan_interval(30, 5, False) == 10
+
+    def test_scan_interval_below_minimum_is_raised(self) -> None:
+        assert util.effective_scan_interval(3, 0, True) == 10
+
+    def test_string_values_are_coerced(self) -> None:
+        assert util.effective_scan_interval("20", "120", False) == 120

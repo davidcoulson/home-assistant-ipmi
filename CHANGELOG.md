@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased (fork)
+
+- Merge upstream 1.23.0. Differences in this fork: addon secrets are never put in the URL automatically (ipmi-server older than 2.5.1, and passwords that cannot be an HTTP header, need **Legacy addon query authentication**); `$password$` in a `send_command` command is still sent in the query.
+- **Allow legacy RMCP** no longer blocks a python-ipmi connection set to IPMI 2.0 (RMCP+).
+
 ## 2026.11.26.01 — 2026-11-26 (fork)
 
 - Use addon secret headers by default, disable redirects, and warn for remote plain HTTP; retain explicit legacy query authentication.
@@ -22,6 +27,32 @@
 - Options, reconfigure and reauth reload the entry once
 - RMCP polls and power commands retry once when a cached BMC session has expired
 - RMCP sensors with the same name no longer overwrite each other
+
+## 1.23.0 — 2026-11-26
+
+### Added
+
+- Optional **IPMI 2.0 (RMCP+)** for the native python-ipmi connection, with a configurable **cipher suite** ([#100](https://github.com/ateodorescu/home-assistant-ipmi/issues/100)). Set under advanced setup / **Reconfigure**: *IPMI protocol (python-ipmi)* and *Cipher suite (IPMI 2.0 only)*. Fixes BMCs that reject IPMI 1.5 logins, such as the ASRock Rack X470D4U (use IPMI 2.0 with cipher suite 3)
+- The **Kg key** is now used by python-ipmi when IPMI 2.0 is selected
+- DCMI power readings on the python-ipmi (RMCP) path, for BMCs that only report power through `ipmitool dcmi power reading` and not as SDR sensors, such as Supermicro X11 ([#94](https://github.com/ateodorescu/home-assistant-ipmi/issues/94)). Installs without the addon (for example Docker) now get the same **Instantaneous power reading**, **Minimum/Maximum during sampling period** and **Average power reading over sample period** sensors (plus **Sampling period** when the `time` sensor type is selected) that the addon already provides, with the same entity keys, so energy sensors work too. The reading is best effort: it is only requested when the `power` sensor type is selected, errors never fail the poll, and BMCs that reject the command are not asked again until the integration reloads. SDR sensors with the same key take precedence, and the addon path is unchanged.
+- **Scan interval while powered off** option (Configure) for a slower poll while the server is off ([#92](https://github.com/ateodorescu/home-assistant-ipmi/issues/92)). After each successful poll the integration picks the next interval from the chassis power state: the normal **Scan interval** while on (or unknown), the new interval while off. Default `0` means "same as the scan interval", so existing setups poll exactly as before. Diagnostics now also show both configured intervals
+
+### Security
+
+- The `ipmi.send_command` service is now limited to **admin** users ([#89](https://github.com/ateodorescu/home-assistant-ipmi/issues/89)). It runs any ipmitool command through the addon with the stored BMC username and password, so non-admin users could previously power servers off, change BMC users or send the credentials to another host. Calls from non-admin users now fail with *Unauthorized*; this includes dashboard buttons and scripts that a non-admin user runs. Admin users and automations fired by triggers (which run without a user) work as before. Uses the same check as Home Assistant's admin-only services and works on every supported Home Assistant version
+- The BMC password and Kg key are sent in the `X-Ipmi-Password` / `X-Ipmi-Kg-Key` headers, not in addon request URLs ([#90](https://github.com/ateodorescu/home-assistant-ipmi/issues/90)). In this fork there is no automatic query fallback: see the fork notes above
+- Addon error messages logged by Home Assistant now also redact URL-encoded passwords (for example ones containing `@`, `&` or spaces)
+
+### Changed
+
+- Requires `python-ipmi>=0.6.1` (first release with RMCP+ support)
+- Config entry version 2.10: existing entries get `native_protocol=rmcp` (IPMI 1.5) and `native_cipher_suite=auto`, so nothing changes unless you opt in. The addon path is unaffected
+
+## 1.22.3 — 2026-09-15
+
+### Fixed
+
+- Addon HTTP calls use a short connect timeout (5s) separate from the 60s read timeout, so an unreachable addon no longer blocks Home Assistant startup for up to ~60–120s before falling back to RMCP ([#91](https://github.com/ateodorescu/home-assistant-ipmi/pull/91))
 
 ## 1.22.2 — 2026-08-24
 

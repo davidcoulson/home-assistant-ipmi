@@ -26,9 +26,11 @@ If the addon / standalone HTTP API is reachable it is used first; otherwise the 
 |---|---|---|
 | Temperature / fan / voltage sensors | yes | yes |
 | Current / power / time sensors | yes (when BMC exposes them) | yes when SDR type/units map (Amps / Watts / seconds) |
+| DCMI power reading (`dcmi power reading`) | yes | yes (best effort, only when the `power` sensor type is selected) |
 | Chassis power commands | yes | yes |
 | Custom `send_command` service | yes only | no |
-| Kg key (RMCP+) | yes | ignored (warning logged) |
+| IPMI 2.0 (RMCP+) | yes (`lanplus`) | optional, see **IPMI protocol** below (default IPMI 1.5) |
+| Kg key (RMCP+) | yes | with IPMI 2.0 only (ignored with a warning over IPMI 1.5) |
 | Connection backend diagnostic | shows `addon` | shows `rmcp` |
 
 ## Installation
@@ -74,6 +76,7 @@ Each configured server (unique alias + BMC host/port) can expose:
 Integration options (Configure) and advanced setup / reconfigure:
 
 - **Scan interval** (seconds) — coordinator poll period (options only)
+- **Scan interval while powered off** (seconds) — poll period while the server reports power off, for example to poll every 15 s while it runs and every 10 minutes while it is off (options only; 0 to 3600, default 0 = same as the scan interval, so nothing changes unless you set it; values below 10 count as 10). The integration switches back to the normal scan interval on the first poll that sees power on, and power buttons/switch trigger an immediate poll. A failed poll keeps the current interval. To control polling entirely from automations instead, turn off *Enable polling for updates* in the entry's system options and call `homeassistant.update_entity` on any IPMI entity.
 - **Sensor types to discover** — which groups are created for *newly discovered* sensors (default: all)
 - **Create energy sensors from power readings** — kWh sensors for the Energy dashboard (default: on; disable if you only want raw power)
 - **Power switch off delay** (seconds) — after soft shutdown, keep the power switch off while the OS stops (default: 60; set to 0 to follow live BMC state immediately; does not affect the State sensor)
@@ -81,6 +84,8 @@ Integration options (Configure) and advanced setup / reconfigure:
 - **Allow legacy RMCP** — enabled by default to preserve fallback. Disable to prevent IPMI 1.5 RMCP when the addon interface is `lanplus` or a Kg key is set. Legacy RMCP cannot provide lanplus encryption or Kg authentication.
 - **Legacy addon query authentication** — advanced setup/reconfigure only; enable for older addons that do not accept secret headers. This puts credentials in URLs.
 - **Connection backend preference** — `auto` (default: try addon first, then RMCP), `addon` (addon only), or `rmcp` (python-ipmi only; skips addon probes). Default matches historical behavior.
+- **IPMI protocol (python-ipmi)** — the LAN protocol used when the integration talks to the BMC directly (no addon): `IPMI 1.5 (RMCP)` (default, same as previous versions) or `IPMI 2.0 (RMCP+)`. Advanced setup / reconfigure only. Does not affect the addon, which keeps using its own *ipmitool interface* and extra parameters.
+- **Cipher suite (IPMI 2.0 only)** — `auto` (default: python-ipmi tries suite 17, then 3) or a fixed suite `1`, `2`, `3`, `15`, `16` or `17`. Ignored with IPMI 1.5. Advanced setup / reconfigure only.
 
 During initial setup or reconfigure, enable **Configure advanced options** to set sensor filters, energy sensors, minimal IPMI, and backend preference. The same settings remain editable later under **Configure**.
 Changing filters does not remove already created entities; enabling a type later can create new ones after reload.
@@ -111,6 +116,8 @@ Alternatively, you can add Home Assistant's **Riemann sum integral** helper on a
 ### `send_command` service
 
 Sends a custom ipmitool-style command through the addon HTTP API only (not available on RMCP-only connections). Placeholders `$host$`, `$port$`, `$username$`, and `$password$` are substituted. If the addon is unreachable or backend preference is `rmcp`, the service returns a clear error (or an empty message when *Ignore errors* is enabled).
+
+Only **admin** users can call `send_command`, because it runs any ipmitool command with the stored BMC credentials. Calls from non-admin users (for example a dashboard button or a script run by a non-admin) fail with *Unauthorized*. Automations fired by triggers run without a user and are not affected ([#89](https://github.com/ateodorescu/home-assistant-ipmi/issues/89)).
 
 The addon API uses GET, with password and Kg key in secret headers by default. Redirects are disabled. Use HTTPS for remote addons; plain HTTP triggers a warning. Older addons require the explicit legacy query authentication option.
 
@@ -153,3 +160,27 @@ Use the **Power** binary sensor or **State** sensor for conditions (`on` / `off`
 - Do not rely on entity unique IDs surviving a remove/re-add (scheme stays `{entry_id}_{alias}_{key}` for backward compatibility; it is **not** migrated to alias-only IDs)
 - State sensor, device actions, and the `send_command` service are kept for backward compatibility alongside buttons and the power binary sensor
 - Default `backend_preference=auto` preserves addon-first then RMCP fallback
+- Default `native_protocol=rmcp` keeps the python-ipmi connection on IPMI 1.5, as in earlier versions; IPMI 2.0 is opt-in
+
+## Troubleshooting
+
+### python-ipmi: privilege errors or timeouts without the addon (e.g. ASRock Rack X470D4U)
+
+Without the addon, the integration connects with python-ipmi over **IPMI 1.5** by default. Some BMCs only accept a user (especially a low-privilege `USER` account) over **IPMI 2.0 / RMCP+**, and IPMI 1.5 then fails with errors such as `CompletionCodeError` with `cc=0x86` (privilege limit) ([#100](https://github.com/ateodorescu/home-assistant-ipmi/issues/100)).
+
+1. Open **Reconfigure** on the entry and tick **Configure advanced options**.
+2. Set **IPMI protocol (python-ipmi)** to **IPMI 2.0 (RMCP+)**.
+3. Leave **Cipher suite** on **auto** first. If the connection opens but requests then time out (`RetryError`), pick a fixed suite: **3** works on the ASRock Rack X470D4U, where the default negotiation picks suite 17 and then hangs.
+
+If you use a **Kg key**, python-ipmi now uses it with IPMI 2.0. Suites 3 and 17 use AES encryption, which needs the `cryptography` package; it ships with Home Assistant.
+
+### Addon: `sdr list full` / signal 11 (e.g. Intel M50CYP)
+
+The integration does not run `ipmitool` itself. Sensor discovery via the addon uses the companion [ipmi-server](https://github.com/ateodorescu/home-assistant-addons) HTTP API, which historically called `ipmitool … sdr list full`. On some Intel M50CYP BMCs that command segfaults (signal 11), while per-type queries such as `sdr type Temperature` still work ([#96](https://github.com/ateodorescu/home-assistant-ipmi/issues/96)).
+
+**Immediate workarounds**
+
+1. In the BMC, enable **Channel 3 / cipher suite 3** under RMCP+ cipher suite configuration (reporter workaround), and set Extra params / `addon_extra_params` to `-C 3`.
+2. Or set **Connection backend preference** to `rmcp` (or leave `auto` so the integration can fall back when the addon returns `success: false`).
+
+**Proper fix** is in the addon: fall back to per-type `sdr type` queries when `sdr list full` fails (never query Memory). Narrowing **Sensor types to discover** alone does not avoid the crash on older addon builds, because those builds still run `sdr list full` and only filter the parsed JSON afterward.
